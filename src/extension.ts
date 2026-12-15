@@ -3,19 +3,25 @@
 // On startup (and when the installed extension set changes, e.g. Claude Code
 // updates into a fresh folder) it (re)applies the RTL payloads to the Claude Code
 // webview, then offers a one-click window reload. All file work is delegated to
-// patcher.ts. The extension never touches anything except the Claude Code webview
-// files and its own *.bak backups, and does no network / telemetry.
+// patcher.ts. The extension never touches anything except the Claude Code files
+// it patches (webview/index.js, the webview stylesheets and - for the plan
+// preview tab - extension.js) and its own *.bak backups, and does no network /
+// telemetry.
 
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { findClaudeCode, isPatched, apply, restore } from './patcher';
+import { findClaudeCode, isWebviewPatched, isPlanPatched, apply, restore, PlanResult } from './patcher';
 
 const STATE_LAST_EXT = 'claudeCodeRtl.lastPatchedExtPath';
+// Which version of this extension did the last apply. A new version carries new
+// payloads, so it must re-apply even though the files already hold an injection.
+const STATE_LAST_VERSION = 'claudeCodeRtl.lastAppliedVersion';
 
 interface Cfg {
 	autoApply: boolean;
 	defaultMode: string;
 	stripEscapedBidi: boolean;
+	patchPlanPreview: boolean;
 }
 
 function getConfig(): Cfg {
@@ -24,6 +30,7 @@ function getConfig(): Cfg {
 		autoApply: c.get<boolean>('autoApply', true),
 		defaultMode: c.get<string>('defaultMode', 'auto'),
 		stripEscapedBidi: c.get<boolean>('stripEscapedBidi', true),
+		patchPlanPreview: c.get<boolean>('patchPlanPreview', true),
 	};
 }
 
@@ -70,24 +77,39 @@ async function runApply(
 		return;
 	}
 
-	const alreadyPatched = isPatched(target.jsPath) && isPatched(target.cssPath);
+	const ownVersion: string = context.extension.packageJSON.version || '';
 	const lastExt = context.globalState.get<string>(STATE_LAST_EXT);
-	// On a silent (startup / onDidChange) pass, do nothing if nothing changed.
-	if (!interactive && alreadyPatched && lastExt === target.extPath) {
+	const lastVersion = context.globalState.get<string>(STATE_LAST_VERSION);
+	// On a silent (startup / onDidChange) pass, do nothing if nothing changed:
+	// same Claude Code folder, same payloads, injection still in place. The plan
+	// preview is left out of the test on purpose - a build whose template we
+	// cannot patch would otherwise re-apply and ask for a reload on every start.
+	if (
+		!interactive &&
+		isWebviewPatched(target) &&
+		lastExt === target.extPath &&
+		lastVersion === ownVersion
+	) {
 		return;
 	}
 
+	let plan: PlanResult;
 	try {
 		const cfg = getConfig();
-		apply(target, payloadsDir, cfg.defaultMode, cfg.stripEscapedBidi);
+		plan = apply(target, payloadsDir, cfg.defaultMode, cfg.stripEscapedBidi, cfg.patchPlanPreview);
 		await context.globalState.update(STATE_LAST_EXT, target.extPath);
+		await context.globalState.update(STATE_LAST_VERSION, ownVersion);
 	} catch (e) {
 		vscode.window.showErrorMessage(`Claude Code RTL: ${errMsg(e)}`);
 		return;
 	}
 
+	const note =
+		plan === 'unsupported'
+			? ' (The plan preview tab of this Claude Code build could not be patched; the chat is.)'
+			: '';
 	await promptReload(
-		`Claude Code RTL applied to Claude Code ${target.version}. Reload the window for it to take effect.`
+		`Claude Code RTL applied to Claude Code ${target.version}. Reload the window for it to take effect.${note}`
 	);
 }
 
@@ -100,6 +122,7 @@ async function runRestore(context: vscode.ExtensionContext): Promise<void> {
 	try {
 		restore(target);
 		await context.globalState.update(STATE_LAST_EXT, undefined);
+		await context.globalState.update(STATE_LAST_VERSION, undefined);
 	} catch (e) {
 		vscode.window.showErrorMessage(`Claude Code RTL: ${errMsg(e)}`);
 		return;
@@ -113,9 +136,10 @@ function showStatus(): void {
 		vscode.window.showInformationMessage('Claude Code RTL: Claude Code extension not found.');
 		return;
 	}
-	const patched = isPatched(target.jsPath) && isPatched(target.cssPath);
+	const patched = isWebviewPatched(target);
+	const plan = isPlanPatched(target) ? 'patched' : 'not patched';
 	vscode.window.showInformationMessage(
-		`Claude Code RTL: Claude Code ${target.version} — ${patched ? 'PATCHED' : 'not patched'}.`
+		`Claude Code RTL: Claude Code ${target.version} — ${patched ? 'PATCHED' : 'not patched'} (plan preview: ${plan}).`
 	);
 }
 

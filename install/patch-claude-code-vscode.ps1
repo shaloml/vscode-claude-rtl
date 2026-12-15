@@ -2,11 +2,17 @@
 .SYNOPSIS
     In-place patcher for the Claude Code VS Code extension (auto-RTL), Windows.
 .DESCRIPTION
-    Sibling of patch-claude-code-vscode.sh. The extension renders its sidebar UI
-    as a plain webview — <ext>\webview\index.js + index.css on disk, no asar, no
-    integrity hash, no code-signing, owned by the user. So this patcher just
-    appends two shared payloads (payloads\rtl-inject.js / .css) between sentinel
-    comments. Result: a small floating, draggable AUTO / RTL / LTR panel at the top
+    Sibling of patch-claude-code-vscode.sh. The extension renders its UI as a
+    plain webview — <ext>\webview\index.js plus a stylesheet (index.css in the
+    classic look, newLook.css in the new look) on disk, no asar, no integrity
+    hash, no code-signing, owned by the user. So this patcher appends the two
+    shared payloads (payloads\rtl-inject.js / .css) between sentinel comments:
+    the JS to index.js, the CSS to every webview stylesheet. The plan preview is
+    a separate page whose HTML is a template inside the host bundle
+    (<ext>\extension.js), so the same payloads are also placed in that template;
+    that step is best-effort and leaves extension.js untouched when this build's
+    template is not recognised.
+    Result: a small floating, draggable AUTO / RTL / LTR panel at the top
     of the webview. AUTO (default) flips each paragraph to RTL/LTR on its own first
     strong character (English and code stay LTR); RTL/LTR force one direction across
     the whole webview while code/editors stay LTR. Mode + panel position persist in
@@ -60,6 +66,20 @@ function Confirm-Action([string]$Question) {
 }
 
 # -----------------------------------------------------------------------------
+# The stylesheets the webview can link
+#
+# index.css (classic look), newLook.css (new look) and whatever a later build
+# adds: the host picks one per look, so all of them get the CSS payload.
+# monaco.css is the code editor's own sheet and is left alone.
+# -----------------------------------------------------------------------------
+function Get-Stylesheets([string]$WebviewDir) {
+	if (-not (Test-Path $WebviewDir)) { return @() }
+	return @(Get-ChildItem -Path $WebviewDir -File -Filter '*.css' -ErrorAction SilentlyContinue |
+		Where-Object { $_.Extension -eq '.css' -and $_.Name -ne 'monaco.css' } |
+		Sort-Object Name | ForEach-Object { $_.FullName })
+}
+
+# -----------------------------------------------------------------------------
 # Locate the Claude Code extension
 #
 # Search the editors that can host it; pick the most recently modified install
@@ -78,8 +98,8 @@ function Find-ExtDir {
 		Get-ChildItem -Path $root -Directory -Filter 'anthropic.claude-code-*' -ErrorAction SilentlyContinue |
 			ForEach-Object {
 				$js  = Join-Path $_.FullName 'webview\index.js'
-				$css = Join-Path $_.FullName 'webview\index.css'
-				if ((Test-Path $js) -and (Test-Path $css)) {
+				$css = @(Get-Stylesheets (Join-Path $_.FullName 'webview'))
+				if ((Test-Path $js) -and ($css.Count -gt 0)) {
 					if ((-not $best) -or ($_.LastWriteTime -gt $best.LastWriteTime)) { $best = $_ }
 				}
 			}
@@ -123,6 +143,73 @@ function Invoke-Preflight {
 		throw 'Aborted by user.'
 	}
 	return $extDir
+}
+
+# -----------------------------------------------------------------------------
+# Plan preview
+#
+# The plan preview is its own page: an HTML template literal inside the host
+# bundle. Both payloads go right before that template's </body>, escaped for a
+# template literal, in a <style> and a <script nonce="{{NONCE}}"> (the host fills
+# every {{NONCE}} itself, so the script passes the page's CSP). Always built from
+# the pristine .bak, written beside the file and moved over it, and skipped on
+# any doubt — this file is Claude Code itself. Byte-for-byte the same block as
+# src\patcher.ts and the .sh produce.
+#
+# The bundle is handled as Latin-1 text: one char per byte, so nothing outside
+# the inserted block can change, whatever bytes the bundle holds.
+# -----------------------------------------------------------------------------
+function Install-PlanPatch([string]$HostPath, [string]$CssPayload, [string]$JsPayload) {
+	if (-not (Test-Path $HostPath)) { return $false }
+	$bak = "$HostPath.bak"
+	if (-not (Test-Path $bak)) { Copy-Item $HostPath $bak -Force }
+	$tmp = [IO.Path]::ChangeExtension($HostPath, '.rtl-tmp.js')
+	try {
+		# A payload that closes the element it is put in would spill into the page.
+		if (($CssPayload + $JsPayload) -match '</(script|style|body)') { throw 'payload closes its own element' }
+		$latin1 = [Text.Encoding]::GetEncoding(28591)
+		$src = $latin1.GetString([IO.File]::ReadAllBytes($bak))
+		$ordinal = [StringComparison]::Ordinal
+		$anchor = -1
+		foreach ($a in @('id="comment-banner"', 'placeholder="Find in plan"')) {
+			$anchor = $src.IndexOf($a, $ordinal)
+			if ($anchor -ge 0) { break }
+		}
+		if ($anchor -lt 0) { throw 'plan template not found' }
+		$close = $src.IndexOf('</body>', $anchor, $ordinal)
+		if ($close -lt 0) { throw 'plan template has no </body>' }
+		$between = $src.Substring($anchor, $close - $anchor)
+		# The page must still take its script nonce from the placeholder, and the
+		# anchor and that </body> must sit in one template literal: no unescaped
+		# backtick between them.
+		if ($between.IndexOf('nonce="{{NONCE}}"', $ordinal) -lt 0) { throw 'no nonce placeholder' }
+		if ([regex]::Replace($between, '\\[\s\S]', '').Contains('`')) { throw 'template ends before </body>' }
+		$html = "<style>`n$($script:SentinelBegin)`n$CssPayload`n$($script:SentinelEnd)`n</style>`n" +
+			"<script nonce=`"{{NONCE}}`">`n$($script:SentinelBegin)`n" +
+			"window.__claudeCodeRtlSurface=`"plan`";`n$JsPayload`n$($script:SentinelEnd)`n</script>`n"
+		# Escape for a template literal: a backslash before each \, backtick and $.
+		$escaped = [regex]::Replace($html, '[\\`$]', '\$0')
+		$utf8 = New-Object System.Text.UTF8Encoding $false
+		$block = $latin1.GetString($utf8.GetBytes($escaped))
+		[IO.File]::WriteAllBytes($tmp, $latin1.GetBytes($src.Substring(0, $close) + $block + $src.Substring($close)))
+		# Last line of defence when node is around: never install a bundle that
+		# does not parse.
+		$node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+		if ($node) {
+			$ErrorActionPreference = 'Continue'
+			& $node.Source --check $tmp 2>$null | Out-Null
+			$ErrorActionPreference = 'Stop'
+			if ($LASTEXITCODE -ne 0) { throw 'patched bundle does not parse' }
+		}
+		Move-Item -LiteralPath $tmp -Destination $HostPath -Force
+		return $true
+	} catch {
+		$ErrorActionPreference = 'Stop'
+		Write-Log "Plan preview skipped: $($_.Exception.Message)"
+		if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force }
+		Copy-Item $bak $HostPath -Force
+		return $false
+	}
 }
 
 # -----------------------------------------------------------------------------
@@ -275,27 +362,28 @@ function Install-Patch {
 	Write-Host "`n=== Claude Code (VS Code) auto-RTL patch ===`n" -ForegroundColor Cyan
 	$extDir = Invoke-Preflight
 	$webview = Join-Path $extDir 'webview'
-	$css = Join-Path $webview 'index.css'
-	$js  = Join-Path $webview 'index.js'
+	$cssFiles = @(Get-Stylesheets $webview)
+	$js       = Join-Path $webview 'index.js'
+	$hostJs   = Join-Path $extDir 'extension.js'
 	$srcDir = Resolve-SrcDir
 	if (-not $srcDir) { throw 'Payload files (rtl-inject.*) not found next to this script.' }
+	if ($cssFiles.Count -eq 0) { throw "No webview stylesheet found in $webview." }
 
 	# Safety: an injection already present but no .bak means we'd bake the patch
 	# into the backup — refuse rather than lose the pristine original.
-	if ((-not (Test-Path "$css.bak")) -and (Test-HasInjection $css)) {
-		throw 'index.css already contains an injection but has no .bak. Reinstall the extension, then re-run.'
-	}
-	if ((-not (Test-Path "$js.bak")) -and (Test-HasInjection $js)) {
-		throw 'index.js already contains an injection but has no .bak. Reinstall the extension, then re-run.'
+	foreach ($f in @($cssFiles + $js + $hostJs)) {
+		if ((-not (Test-Path "$f.bak")) -and (Test-HasInjection $f)) {
+			throw "$(Split-Path -Leaf $f) already contains an injection but has no .bak. Reinstall the extension, then re-run."
+		}
 	}
 
 	Write-Step 'Backing up pristine webview files (first run only)...'
-	if (-not (Test-Path "$css.bak")) { Copy-Item $css "$css.bak" -Force; Write-Ok 'index.css.bak' }
-	if (-not (Test-Path "$js.bak"))  { Copy-Item $js  "$js.bak"  -Force; Write-Ok 'index.js.bak' }
+	foreach ($f in @($cssFiles + $js)) {
+		if (-not (Test-Path "$f.bak")) { Copy-Item $f "$f.bak" -Force; Write-Ok "$(Split-Path -Leaf $f).bak" }
+	}
 
 	Write-Step 'Restoring originals before re-injecting (idempotency)...'
-	Copy-Item "$css.bak" $css -Force
-	Copy-Item "$js.bak"  $js  -Force
+	foreach ($f in @($cssFiles + $js)) { Copy-Item "$f.bak" $f -Force }
 
 	Write-Step 'Injecting auto-RTL payloads...'
 	# UTF-8 without BOM: the originals are UTF-8 and the JS payload carries Hebrew
@@ -303,14 +391,23 @@ function Install-Patch {
 	$utf8 = New-Object System.Text.UTF8Encoding $false
 	$cssPayload = [IO.File]::ReadAllText((Join-Path $srcDir 'rtl-inject.css'))
 	$jsPayload  = [IO.File]::ReadAllText((Join-Path $srcDir 'rtl-inject.js'))
-	[IO.File]::AppendAllText($css,
-		"`n$($script:SentinelBegin)`n$cssPayload`n$($script:SentinelEnd)`n", $utf8)
-	Write-Ok 'index.css <- rtl-inject.css'
+	foreach ($css in $cssFiles) {
+		[IO.File]::AppendAllText($css,
+			"`n$($script:SentinelBegin)`n$cssPayload`n$($script:SentinelEnd)`n", $utf8)
+		Write-Ok "$(Split-Path -Leaf $css) <- rtl-inject.css"
+	}
 	# Lead with a bare ';' so we never glue onto a trailing call expression in the
 	# minified bundle; the payload runs under the page's existing CSP nonce.
 	[IO.File]::AppendAllText($js,
 		"`n;`n$($script:SentinelBegin)`n$jsPayload`n$($script:SentinelEnd)`n", $utf8)
 	Write-Ok 'index.js <- rtl-inject.js'
+
+	Write-Step 'Patching the plan preview (extension.js)...'
+	if (Install-PlanPatch $hostJs $cssPayload $jsPayload) {
+		Write-Ok 'extension.js <- rtl-inject.css + rtl-inject.js (plan preview)'
+	} else {
+		Write-Warn2 'Plan preview not patched (template not recognised); extension.js left untouched. The chat is patched.'
+	}
 
 	Save-PatchState $extDir
 	Save-StableBundle $srcDir
@@ -332,14 +429,20 @@ function Install-Patch {
 function Restore-Patch {
 	$extDir = Find-ExtDir
 	if (-not $extDir) { throw 'Claude Code extension not found.' }
-	$css = Join-Path $extDir 'webview\index.css'
-	$js  = Join-Path $extDir 'webview\index.js'
+	$js     = Join-Path $extDir 'webview\index.js'
+	$hostJs = Join-Path $extDir 'extension.js'
 
-	Write-Step 'Restoring original webview files from backup...'
-	if (Test-Path "$css.bak") { Copy-Item "$css.bak" $css -Force; Write-Ok 'index.css restored' }
-	else { Write-Warn2 'no index.css.bak' }
+	Write-Step 'Restoring original files from backup...'
+	$restored = $false
+	foreach ($css in @(Get-Stylesheets (Join-Path $extDir 'webview'))) {
+		if (Test-Path "$css.bak") {
+			Copy-Item "$css.bak" $css -Force; Write-Ok "$(Split-Path -Leaf $css) restored"; $restored = $true
+		}
+	}
+	if (-not $restored) { Write-Warn2 'no stylesheet backup (*.css.bak)' }
 	if (Test-Path "$js.bak") { Copy-Item "$js.bak" $js -Force; Write-Ok 'index.js restored' }
 	else { Write-Warn2 'no index.js.bak' }
+	if (Test-Path "$hostJs.bak") { Copy-Item "$hostJs.bak" $hostJs -Force; Write-Ok 'extension.js restored' }
 	Uninstall-AutoUpdateTask
 	Write-Host "`n=== Restore complete (reload the VS Code window) ===`n" -ForegroundColor Green
 }
