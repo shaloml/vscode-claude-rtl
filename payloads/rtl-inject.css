@@ -1,8 +1,15 @@
 /* Claude Code RTL — webview direction guards.
  *
- * Injected (between sentinel comments) into the Claude Code VS Code extension's
- * webview stylesheet (<claude-code-ext>/webview/index.css) by this project's
- * extension or the standalone installers. The JS payload pins an explicit
+ * Injected (between sentinel comments) by this project's extension or the
+ * standalone installers into every stylesheet the Claude Code webview may link
+ * (<claude-code-ext>/webview/index.css for the classic look, newLook.css for
+ * the new one) and, inside a <style>, into the plan preview page. The JS
+ * payload tags <html> with the page it runs in:
+ *   data-claude-rtl-surface="chat|plan"  which page this is
+ *   data-claude-rtl-native               the new look, which decides each
+ *                                        block's direction itself (AUTO then
+ *                                        leaves it alone)
+ * In the classic look and the plan preview the JS payload pins an explicit
  * dir="rtl"/"ltr" on each text block (so prose flips per-paragraph while tool
  * rows / code / buttons stay LTR), tags the assistant turn with
  * data-claude-rtl-gutter when its prose is RTL, and (in forced modes) tags
@@ -85,11 +92,37 @@ html[data-claude-rtl-mode="ltr"] :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, 
 	direction: ltr !important;
 	unicode-bidi: isolate !important;
 }
+/* The new look also pins dir on the containers — <ul dir>, <ol dir> and the
+ * table's scroll box — from their content. Left alone, a forced direction
+ * reaches the items but not their list, so the marker lands on the side the
+ * list has no padding for and is clipped, and a table keeps its column order. */
+html[data-claude-rtl-mode="rtl"] :is(ul, ol, table, [data-table-box]) {
+	direction: rtl !important;
+}
+html[data-claude-rtl-mode="ltr"] :is(ul, ol, table, [data-table-box]) {
+	direction: ltr !important;
+}
+/* ...and it parks a shrink-wrapped RTL table on the right with a physical
+ * `margin-left: auto`, keyed off the dir it pinned. Follow the forced side. */
+html[data-claude-rtl-native][data-claude-rtl-mode="rtl"] [data-table-box] {
+	margin-left: auto !important;
+	margin-right: 0 !important;
+}
+html[data-claude-rtl-native][data-claude-rtl-mode="ltr"] [data-table-box] {
+	margin-left: 0 !important;
+	margin-right: auto !important;
+}
 html[data-claude-rtl-mode="rtl"] [dir="auto"]:not(pre *):not(code *):not(.monaco-editor *) {
 	direction: rtl !important;
 }
 html[data-claude-rtl-mode="ltr"] [dir="auto"]:not(pre *):not(code *):not(.monaco-editor *) {
 	direction: ltr !important;
+}
+/* The new look goes one further on the user bubble: its <span dir="auto"> also
+ * gets `unicode-bidi: plaintext`, which keeps resolving the base direction
+ * from the text whatever `direction` says. Cancel it the same way. */
+html[data-claude-rtl-native]:is([data-claude-rtl-mode="rtl"], [data-claude-rtl-mode="ltr"]) span[dir="auto"]:not(pre *):not(code *):not(.monaco-editor *) {
+	unicode-bidi: isolate !important;
 }
 
 /* AUTO mode: the dir attribute we lock per block only carries UA-level styles,
@@ -115,16 +148,17 @@ li[data-ccr][dir="rtl"] {
 }
 
 /* Force-RTL has no per-turn gutter marker (AUTO only tags RTL turns), so mirror
- * every turn's gutter + timeline rail to the right off the root attribute. */
-html[data-claude-rtl-mode="rtl"] [class*="timelineMessage"] {
+ * every turn's gutter + timeline rail to the right off the root attribute.
+ * Classic look only: these are its measurements. */
+html[data-claude-rtl-mode="rtl"]:not([data-claude-rtl-native]) [class*="timelineMessage"] {
 	padding-left: 0;
 	padding-right: 30px;
 }
-html[data-claude-rtl-mode="rtl"] [class*="timelineMessage"]:before {
+html[data-claude-rtl-mode="rtl"]:not([data-claude-rtl-native]) [class*="timelineMessage"]:before {
 	left: auto;
 	right: 9px;
 }
-html[data-claude-rtl-mode="rtl"] [class*="timelineMessage"]:after {
+html[data-claude-rtl-mode="rtl"]:not([data-claude-rtl-native]) [class*="timelineMessage"]:after {
 	left: auto;
 	right: 12px;
 }
@@ -132,6 +166,28 @@ html[data-claude-rtl-mode="rtl"] [class*="timelineMessage"]:after {
  * specificity (0,2,0). The extra [class] (same attribute, counted again)
  * lifts this to (0,2,1) so the forced mode actually wins. */
 html[data-claude-rtl-mode="rtl"] [class*="userMessageContainer"][class] {
+	text-align: right;
+}
+
+/* ---- Plan / markdown preview tab ------------------------------------------
+ * A separate, static page (see the JS payload header) with physical-only
+ * spacing: `ul, ol { padding-left: 32px }`, a left quote bar, left-aligned
+ * cells. Physical sides never follow `direction`, so mirror them for every
+ * block that reads RTL — the ones AUTO locked (data-ccr) and, under force-RTL,
+ * all of them. Lists are decided as a whole on this page, so their markers and
+ * nesting follow without the list-style-position workaround above. */
+html[data-claude-rtl-surface="plan"] :is(ul, ol)[data-ccr][dir="rtl"],
+html[data-claude-rtl-surface="plan"][data-claude-rtl-mode="rtl"] :is(ul, ol) {
+	padding-left: 0;
+	padding-right: 32px;
+}
+html[data-claude-rtl-surface="plan"] blockquote[data-ccr][dir="rtl"],
+html[data-claude-rtl-surface="plan"][data-claude-rtl-mode="rtl"] blockquote {
+	border-left: 0;
+	border-right: 3px solid var(--vscode-textBlockQuote-border);
+}
+html[data-claude-rtl-surface="plan"] :is(td, th)[data-ccr][dir="rtl"],
+html[data-claude-rtl-surface="plan"][data-claude-rtl-mode="rtl"] :is(td, th) {
 	text-align: right;
 }
 
@@ -151,6 +207,10 @@ html[data-claude-rtl-mode="rtl"] [class*="userMessageContainer"][class] {
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 	font-family: -apple-system, system-ui, "Segoe UI", sans-serif;
 	direction: ltr; /* keep button order + layout LTR under any forced mode */
+	/* `left: 50%` caps the shrink-to-fit width at half the viewport; in a narrow
+	 * column on a page that breaks words anywhere (the plan preview) the labels
+	 * would otherwise wrap one letter per line. */
+	white-space: nowrap;
 	user-select: none;
 	-webkit-user-select: none;
 }

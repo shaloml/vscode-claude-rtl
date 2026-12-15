@@ -2,7 +2,7 @@
 	"name": "vscode-claude-rtl",
 	"displayName": "Claude Code RTL (Hebrew / Arabic)",
 	"description": "Right-to-left (Hebrew/Arabic) support for the Claude Code chat sidebar, with a floating AUTO / RTL / LTR panel.",
-	"version": "0.2.3",
+	"version": "0.3.0",
 	"publisher": "shaloml",
 	"license": "MIT",
 	"author": "Shalom Levi",
@@ -73,6 +73,11 @@
 					"type": "boolean",
 					"default": true,
 					"markdownDescription": "Hide literal bidi-escape text (the six ASCII characters `\\u200F`, `\\u200E`, `\\u200B`) that the model sometimes emits into chat prose. Display-only — the transcript is untouched, and text inside code blocks, inline code and the composer is never altered."
+				},
+				"claudeCodeRtl.patchPlanPreview": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "Also add RTL support to Claude Code's plan / markdown preview tab. That tab is a separate page whose HTML lives inside Claude Code's `extension.js`, so this edits that file too (backed up to `extension.js.bak`, syntax-checked before it is written). Turn off to touch only the webview files; run **Claude Code RTL: Enable / Re-apply** after changing it."
 				}
 			}
 		}

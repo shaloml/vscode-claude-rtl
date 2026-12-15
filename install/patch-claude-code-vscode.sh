@@ -2,11 +2,18 @@
 #
 # In-place patcher for the Claude Code VS Code extension (auto-RTL).
 #
-# The extension renders its sidebar UI as a plain webview — <ext>/webview/index.js
-# + index.css on disk, no asar, no integrity hash, no code-signing, owned by the
-# user. So this patcher just appends two payloads (a dir="auto" stamper + a small
-# CSS guard) between sentinel comments. Result: Hebrew paragraphs flip to RTL and
-# right-align on their own, English and code stay LTR. No toggle, fully automatic.
+# The extension renders its UI as a plain webview — <ext>/webview/index.js plus a
+# stylesheet (index.css in the classic look, newLook.css in the new look) on
+# disk, no asar, no integrity hash, no code-signing, owned by the user. So this
+# patcher appends the two shared payloads (payloads/rtl-inject.js / .css) between
+# sentinel comments: the JS to index.js, the CSS to every webview stylesheet.
+# Result: a small floating AUTO / RTL / LTR panel; Hebrew paragraphs flip to RTL
+# on their own, English and code stay LTR.
+#
+# The plan preview is a separate page whose HTML is a template inside the host
+# bundle (<ext>/extension.js), so the same payloads are also placed in that
+# template. That step needs perl and is best-effort: if this build's template is
+# not recognised, extension.js is left untouched and only the chat is patched.
 #
 # Runs on macOS AND Linux — the webview files sit at the same relative path under
 # ~/.vscode/extensions on both. Same idempotency model (back up the originals to
@@ -17,7 +24,7 @@
 #
 # Usage:
 #   ./patch-claude-code-vscode.sh                  # install (prompts first)
-#   ./patch-claude-code-vscode.sh --restore        # revert index.js/index.css
+#   ./patch-claude-code-vscode.sh --restore        # revert every patched file
 #   ./patch-claude-code-vscode.sh --yes            # unattended (auto-approve)
 #   ./patch-claude-code-vscode.sh --no-auto-update # skip the re-patch LaunchAgent
 #   ./patch-claude-code-vscode.sh --enable-auto-update | --disable-auto-update
@@ -87,6 +94,19 @@ file_mtime() {
 	esac
 }
 
+# --- the stylesheets the webview can link -----------------------------------
+# index.css (classic look), newLook.css (new look) and whatever a later build
+# adds: the host picks one per look, so all of them get the CSS payload.
+# monaco.css is the code editor's own sheet and is left alone.
+list_stylesheets() {
+	local f
+	for f in "$1"/*.css; do
+		[[ -f "$f" ]] || continue
+		[[ "$(basename "$f")" == 'monaco.css' ]] && continue
+		printf '%s\n' "$f"
+	done
+}
+
 # --- locate the Claude Code extension ---------------------------------------
 # Search the editors that can host it; pick the most recently modified install
 # that actually has a webview (so during an update we patch the NEW folder).
@@ -101,7 +121,7 @@ find_ext_dir() {
 	for root in "${roots[@]}"; do
 		[[ -d "$root" ]] || continue
 		for d in "$root"/anthropic.claude-code-*; do
-			[[ -f "$d/webview/index.js" && -f "$d/webview/index.css" ]] || continue
+			[[ -f "$d/webview/index.js" && -n "$(list_stylesheets "$d/webview")" ]] || continue
 			t=$(file_mtime "$d")
 			if [[ "$t" -ge "$best_t" ]]; then best_t="$t"; best="$d"; fi
 		done
@@ -147,45 +167,60 @@ install_patch() {
 	# empty return means "not found" or "user declined"; stop cleanly here.
 	local ext_dir; ext_dir=$(preflight)
 	[[ -n "$ext_dir" ]] || exit 1
-	local css="$ext_dir/webview/index.css"
 	local js="$ext_dir/webview/index.js"
+	local host="$ext_dir/extension.js"
 	local src_dir; src_dir=$(resolve_src_dir) || die 'Payload files (rtl-inject.*) not found next to this script.'
+	local css_files=() f
+	while IFS= read -r f; do css_files+=("$f"); done < <(list_stylesheets "$ext_dir/webview")
+	[[ ${#css_files[@]} -gt 0 ]] || die "No webview stylesheet found in $ext_dir/webview."
 
-	[[ -w "$css" && -w "$js" ]] || die "Webview files are not writable: $ext_dir/webview (check permissions)."
+	for f in "$js" "${css_files[@]}"; do
+		[[ -w "$f" ]] || die "Webview files are not writable: $ext_dir/webview (check permissions)."
+	done
 
 	# Safety: if there's already an injection but no backup, we can't recover the
 	# pristine file — refuse rather than baking the patch into the .bak.
-	if [[ ! -f "$css.bak" ]] && grep -qF "$SENTINEL_BEGIN" "$css" 2>/dev/null; then
-		die "index.css already contains an injection but has no .bak. Reinstall the extension, then re-run."
-	fi
-	if [[ ! -f "$js.bak" ]] && grep -qF "$SENTINEL_BEGIN" "$js" 2>/dev/null; then
-		die "index.js already contains an injection but has no .bak. Reinstall the extension, then re-run."
-	fi
+	for f in "$js" "${css_files[@]}" "$host"; do
+		if [[ -f "$f" && ! -f "$f.bak" ]] && grep -qF "$SENTINEL_BEGIN" "$f" 2>/dev/null; then
+			die "$(basename "$f") already contains an injection but has no .bak. Reinstall the extension, then re-run."
+		fi
+	done
 
 	step 'Backing up pristine webview files (first run only)...'
-	[[ -f "$css.bak" ]] || { cp -p "$css" "$css.bak"; ok 'index.css.bak'; }
-	[[ -f "$js.bak" ]]  || { cp -p "$js"  "$js.bak";  ok 'index.js.bak'; }
+	for f in "${css_files[@]}" "$js"; do
+		[[ -f "$f.bak" ]] || { cp -p "$f" "$f.bak"; ok "$(basename "$f").bak"; }
+	done
 
 	step 'Restoring originals before re-injecting (idempotency)...'
-	cp -p "$css.bak" "$css"
-	cp -p "$js.bak"  "$js"
+	for f in "${css_files[@]}" "$js"; do
+		cp -p "$f.bak" "$f"
+	done
 
 	step 'Injecting auto-RTL payloads...'
 	# CSS: the linked stylesheet allows the appended block to apply directly.
-	{
-		printf '\n%s\n' "$SENTINEL_BEGIN"
-		cat "$src_dir/rtl-inject.css"
-		printf '%s\n' "$SENTINEL_END"
-	} >> "$css"
-	ok 'index.css <- rtl-inject.css'
+	for f in "${css_files[@]}"; do
+		{
+			printf '\n%s\n' "$SENTINEL_BEGIN"
+			cat "$src_dir/rtl-inject.css"
+			printf '\n%s\n' "$SENTINEL_END"
+		} >> "$f"
+		ok "$(basename "$f") <- rtl-inject.css"
+	done
 	# JS: lead with a bare ';' so we never glue onto a trailing call expression
 	# in the minified bundle; the payload runs under the page's existing nonce.
 	{
 		printf '\n;\n%s\n' "$SENTINEL_BEGIN"
 		cat "$src_dir/rtl-inject.js"
-		printf '%s\n' "$SENTINEL_END"
+		printf '\n%s\n' "$SENTINEL_END"
 	} >> "$js"
 	ok 'index.js <- rtl-inject.js'
+
+	step 'Patching the plan preview (extension.js)...'
+	if patch_plan_preview "$host" "$src_dir"; then
+		ok 'extension.js <- rtl-inject.css + rtl-inject.js (plan preview)'
+	else
+		warn 'Plan preview not patched (needs perl and a recognised template); extension.js left untouched. The chat is patched.'
+	fi
 
 	mkdir -p "$STATE_DIR"
 	write_state "$ext_dir"
@@ -199,6 +234,63 @@ install_patch() {
 
 	printf '\n\033[32m=== PATCH COMPLETE ===\033[0m\n' >&2
 	printf '\033[33m    Reload the webview: VS Code -> "Developer: Reload Window" (or restart VS Code).\033[0m\n\n' >&2
+}
+
+# --- plan preview -----------------------------------------------------------
+# The plan preview is its own page: an HTML template literal inside the host
+# bundle. Both payloads go right before that template's </body>, escaped for a
+# template literal, in a <style> and a <script nonce="{{NONCE}}"> (the host fills
+# every {{NONCE}} itself, so the script passes the page's CSP). Always built from
+# the pristine .bak, written beside the file and moved over it, and skipped on
+# any doubt — this file is Claude Code itself. Byte-for-byte the same block as
+# src/patcher.ts and the .ps1 produce.
+patch_plan_preview() {
+	local host="$1" src_dir="$2"
+	local tmp="${host%.js}.rtl-tmp.js"
+	[[ -f "$host" && -w "$host" ]] || return 1
+	command -v perl >/dev/null 2>&1 || return 1
+	[[ -f "$host.bak" ]] || cp -p "$host" "$host.bak" || return 1
+	# Start from a copy of the backup so the result keeps the file's mode.
+	cp -p "$host.bak" "$tmp" || return 1
+	if ! perl - "$host.bak" "$src_dir/rtl-inject.css" "$src_dir/rtl-inject.js" "$tmp" \
+		"$SENTINEL_BEGIN" "$SENTINEL_END" <<'PERL'
+use strict; use warnings;
+my ($bak, $cssf, $jsf, $out, $begin, $end) = @ARGV;
+sub slurp { open(my $h, '<:raw', $_[0]) or exit 2; local $/; my $d = <$h>; close $h; return $d; }
+my ($src, $css, $js) = (slurp($bak), slurp($cssf), slurp($jsf));
+# A payload that closes the element it is put in would spill into the page.
+exit 3 if ($css . $js) =~ m{</(?:script|style|body)}i;
+my $anchor = -1;
+for my $needle ('id="comment-banner"', 'placeholder="Find in plan"') {
+	$anchor = index($src, $needle);
+	last if $anchor >= 0;
+}
+exit 3 if $anchor < 0;
+my $close = index($src, '</body>', $anchor);
+exit 3 if $close < 0;
+my $between = substr($src, $anchor, $close - $anchor);
+# The page must still take its script nonce from the placeholder, and the anchor
+# and that </body> must sit in one template literal: no unescaped backtick between.
+exit 3 if index($between, 'nonce="{{NONCE}}"') < 0;
+(my $bare = $between) =~ s/\\.//gs;
+exit 3 if index($bare, '`') >= 0;
+my $html = "<style>\n$begin\n$css\n$end\n</style>\n"
+	. "<script nonce=\"{{NONCE}}\">\n$begin\n"
+	. "window.__claudeCodeRtlSurface=\"plan\";\n$js\n$end\n</script>\n";
+$html =~ s/([\\`\$])/\\$1/g;
+open(my $o, '>:raw', $out) or exit 2;
+print $o substr($src, 0, $close), $html, substr($src, $close);
+close($o) or exit 2;
+PERL
+	then
+		rm -f "$tmp"; cp -p "$host.bak" "$host"; return 1
+	fi
+	# Last line of defence when node is around: never install a bundle that does
+	# not parse.
+	if command -v node >/dev/null 2>&1 && ! node --check "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp"; cp -p "$host.bak" "$host"; return 1
+	fi
+	mv -f "$tmp" "$host"
 }
 
 # --- patch state ------------------------------------------------------------
@@ -412,12 +504,17 @@ disable_auto_update_linux() {
 restore_patch() {
 	local ext_dir; ext_dir=$(find_ext_dir)
 	[[ -n "$ext_dir" ]] || die 'Claude Code extension not found.'
-	local css="$ext_dir/webview/index.css"
 	local js="$ext_dir/webview/index.js"
+	local host="$ext_dir/extension.js"
+	local f restored=0
 
-	step 'Restoring original webview files from backup...'
-	[[ -f "$css.bak" ]] && { cp -p "$css.bak" "$css"; ok 'index.css restored'; } || warn 'no index.css.bak'
-	[[ -f "$js.bak" ]]  && { cp -p "$js.bak"  "$js";  ok 'index.js restored'; }  || warn 'no index.js.bak'
+	step 'Restoring original files from backup...'
+	while IFS= read -r f; do
+		[[ -f "$f.bak" ]] && { cp -p "$f.bak" "$f"; ok "$(basename "$f") restored"; restored=1; }
+	done < <(list_stylesheets "$ext_dir/webview")
+	[[ $restored -eq 1 ]] || warn 'no stylesheet backup (*.css.bak)'
+	[[ -f "$js.bak" ]]   && { cp -p "$js.bak"   "$js";   ok 'index.js restored'; }   || warn 'no index.js.bak'
+	[[ -f "$host.bak" ]] && { cp -p "$host.bak" "$host"; ok 'extension.js restored'; }
 	disable_auto_update
 	printf '\n\033[32m=== Restore complete (reload the VS Code window) ===\033[0m\n\n' >&2
 }

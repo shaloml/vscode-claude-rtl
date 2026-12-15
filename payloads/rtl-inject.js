@@ -1,12 +1,15 @@
 // Claude Code RTL — webview direction payload.
 //
-// This file is injected (verbatim, between sentinel comments) into the Claude
-// Code VS Code extension's webview bundle:
-//   <claude-code-ext>/webview/index.js
-// either by this project's VS Code extension (src/patcher.ts) or by the
-// standalone installers (install/patch-claude-code-vscode.{sh,ps1}). The webview
-// links that file with the page's CSP nonce, so this code inherits the nonce for
-// free — no host-side edit needed.
+// This file is injected (verbatim, between sentinel comments) by this project's
+// VS Code extension (src/patcher.ts) or by the standalone installers
+// (install/patch-claude-code-vscode.{sh,ps1}) into two places:
+//   <claude-code-ext>/webview/index.js — the bundle behind the chat, the sidebar,
+//     the session list and every dialog they open (plugins, settings...). The
+//     webview links that file with the page's CSP nonce, so this code inherits
+//     the nonce for free.
+//   <claude-code-ext>/extension.js — inside the HTML template of the plan /
+//     markdown preview tab, which is a separate page that never loads index.js.
+//     There the patcher sets window.__claudeCodeRtlSurface = 'plan' first.
 //
 // Three modes, chosen from a small floating, draggable panel pinned at the top of
 // the webview (AUTO / RTL / LTR), persisted in localStorage:
@@ -35,8 +38,33 @@
 	if (window.__claudeCodeRtlInit) return;
 	window.__claudeCodeRtlInit = true;
 
+	// Which page this is: 'plan' = the plan / markdown preview tab (flagged by the
+	// patcher, see the header), anything else = the main webview.
+	var SURFACE = window.__claudeCodeRtlSurface === 'plan' ? 'plan' : 'chat';
+
+	// Claude Code's new look (<body data-look="new">, 2.1.34x+) decides every prose
+	// block's direction itself: it pins dir on paragraphs, lists, quotes and tables
+	// from their content and mirrors the user bubble. Stamping our own first-strong
+	// guess on top of that only fights it — a list item we lock LTR inside a list
+	// the app made RTL loses its marker, an RTL one is indented twice. So there
+	// AUTO means "leave the app alone", and this payload only adds the forced
+	// modes, the panel and the escape stripping. The plan preview carries the same
+	// body attribute but has no direction logic at all, hence the SURFACE test.
+	function detectNative() {
+		try {
+			return SURFACE === 'chat' && !!document.body &&
+				document.body.getAttribute('data-look') === 'new';
+		} catch (e) { return false; }
+	}
+	var native = detectNative();
+
 	// Block elements whose direction follows their own first strong character.
-	var BLOCK_SEL = 'p,li,h1,h2,h3,h4,h5,h6,blockquote,td,th,dd,dt,summary,figcaption';
+	// The plan preview is plain static HTML with physical list padding, so there a
+	// list and a table flip as a whole (markers, nesting and column order follow)
+	// and an item inherits from its list instead of being decided on its own.
+	var BLOCK_SEL = SURFACE === 'plan'
+		? 'p,ul,ol,table,h1,h2,h3,h4,h5,h6,blockquote,td,th,dd,dt,summary,figcaption'
+		: 'p,li,h1,h2,h3,h4,h5,h6,blockquote,td,th,dd,dt,summary,figcaption';
 	// The user-message bubble is plain pre-wrap text (no inner <p>), so we pin dir
 	// on its container too — it is single-direction user text, safe to flip whole.
 	var USERMSG_SEL = '[class*="userMessageContainer"]';
@@ -129,9 +157,17 @@
 
 	// Mirror the active mode onto <html> — the CSS payload keys its force rules
 	// (and the force-RTL gutter mirroring) off this attribute. Set it as early as
-	// possible so a forced direction applies before the first paint.
+	// possible so a forced direction applies before the first paint. The surface
+	// and the "app decides direction" flag ride along so the CSS can tell the old
+	// look, the new look and the plan preview apart.
 	function applyRootMode() {
-		try { document.documentElement.setAttribute('data-claude-rtl-mode', mode); } catch (e) { /* ignore */ }
+		try {
+			var root = document.documentElement;
+			root.setAttribute('data-claude-rtl-mode', mode);
+			root.setAttribute('data-claude-rtl-surface', SURFACE);
+			if (native) root.setAttribute('data-claude-rtl-native', '');
+			else root.removeAttribute('data-claude-rtl-native');
+		} catch (e) { /* ignore */ }
 	}
 	applyRootMode();
 
@@ -152,7 +188,7 @@
 	// document root drives direction, so per-element dir must not be set. Every dir
 	// we set is tagged data-ccr so clearOurMarks() can undo it on a mode switch.
 	function decide(el) {
-		if (mode !== 'auto') return;
+		if (mode !== 'auto' || native) return;
 		if (el.__rtlLocked) return;
 		if (el.closest && el.closest(SKIP_SEL)) { el.__rtlLocked = true; return; }
 		var dir = firstStrongDir(el.textContent || '');
@@ -167,7 +203,7 @@
 	// Locked once decided, like decide(). AUTO-mode only (force-RTL mirrors every
 	// turn via a root-attribute CSS rule instead).
 	function markGutter(el) {
-		if (mode !== 'auto') return;
+		if (mode !== 'auto' || native) return;
 		if (el.__gutterLocked) return;
 		var dir = firstStrongDir(el.textContent || '');
 		if (!dir) return; // still neutral; re-check on a later tick
@@ -180,6 +216,7 @@
 	function decideWithin(root) {
 		if (!root || root.nodeType !== 1) return;
 		stripEscapes(root);
+		if (mode !== 'auto' || native) return; // nothing below acts outside our own AUTO
 		if (root.matches) {
 			if (root.matches(GUTTER_SEL)) markGutter(root);
 			if (root.matches(USERMSG_SEL) || root.matches(BLOCK_SEL)) decide(root);
@@ -196,7 +233,7 @@
 	// the user types into doesn't suffer the streaming-oscillation problem. AUTO
 	// only; in a forced mode the composer inherits the root direction instead.
 	function stampInput() {
-		if (mode !== 'auto') return;
+		if (mode !== 'auto' || native) return;
 		var inputs = document.querySelectorAll('[class*="messageInput"]');
 		for (var i = 0; i < inputs.length; i++) {
 			if (!inputs[i].getAttribute('dir')) { inputs[i].setAttribute('dir', 'auto'); inputs[i].setAttribute('data-ccr', ''); }
@@ -344,6 +381,7 @@
 	}
 
 	function start() {
+		native = detectNative(); // <body> is certain to exist by now
 		applyRootMode();
 		sweep();
 		buildPanel();

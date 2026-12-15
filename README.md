@@ -49,6 +49,11 @@ paragraph that *starts* with an English word or inline code locks to LTR. The
 Your chosen mode and the panel position are remembered in the webview's
 `localStorage`.
 
+**Claude Code's new look** (`claudeCode.newLook`) detects direction per block on
+its own, so there AUTO simply leaves the chat to it; **RTL** / **LTR** still force
+the whole webview. The **plan preview** opens as a separate tab with its own
+panel and its own remembered mode.
+
 ---
 
 ## Why a patch is needed
@@ -70,10 +75,17 @@ does — either automatically via the extension, or manually via the scripts.
 In plain terms, so you can decide with full information:
 
 **What it changes**
-- It appends two payloads to **two files inside the installed Claude Code
-  extension**:
-  - `<claude-code-extension>/webview/index.js`
-  - `<claude-code-extension>/webview/index.css`
+- It adds two payloads to **files inside the installed Claude Code extension**:
+  - `<claude-code-extension>/webview/index.js` — the JS payload, appended.
+  - `<claude-code-extension>/webview/*.css` except `monaco.css` (today
+    `index.css` for the classic look and `newLook.css` for the new look) — the
+    CSS payload, appended.
+  - `<claude-code-extension>/extension.js` — Claude Code's main bundle. The
+    **plan preview** is a separate page whose HTML is a template inside this
+    file, so both payloads are inserted into that template. This step is
+    optional (`claudeCodeRtl.patchPlanPreview`) and is skipped, leaving the file
+    untouched, if the template is not recognised or the result fails a syntax
+    check.
 - The payloads are wrapped between sentinel comments
   (`/* >>> claude-code-rtl (auto) >>> */ … <<< */`) so they are easy to find and
   remove. The exact code lives in [`payloads/`](payloads) in this repo — nothing
@@ -87,9 +99,9 @@ In plain terms, so you can decide with full information:
   telemetry or analytics**. Everything runs locally in the webview.
 
 **Safety / reversibility**
-- Before the first change, the originals are copied to `index.js.bak` /
-  `index.css.bak`. Re-applying always restores from those backups first, so it's
-  idempotent.
+- Before the first change, each original is copied next to itself as `*.bak`
+  (`index.js.bak`, `index.css.bak`, `newLook.css.bak`, `extension.js.bak`).
+  Re-applying always restores from those backups first, so it's idempotent.
 - You can fully revert at any time (see [Uninstall / restore](#uninstall--restore)).
 - There is **no code-signing or integrity hash** on this webview, so no binaries
   are re-signed and nothing about VS Code itself is modified.
@@ -158,6 +170,9 @@ skip the watcher. After any (re)patch, reload the webview:
   and after Claude Code updates.
 - `claudeCodeRtl.defaultMode` (`auto` | `rtl` | `ltr`, default `auto`) — the
   initial panel mode until you change it in the panel.
+- `claudeCodeRtl.patchPlanPreview` (default `true`) — also patch the plan
+  preview, which means editing Claude Code's `extension.js`. Turn it off to keep
+  the patch to the `webview` folder only; the plan preview then stays LTR.
 
 ---
 
@@ -186,9 +201,11 @@ Either way, the change only takes effect once the webview reloads
   the extension. (Uninstalling alone leaves the Claude Code files patched until the
   next Claude Code update or a Restore.)
 - **Scripts:** run the patcher with `--restore` / `-Action Restore`.
-- **Manual:** restore `index.js.bak` / `index.css.bak` over `index.js` /
-  `index.css` in the Claude Code `webview` folder, or delete the block between the
-  `claude-code-rtl` sentinel comments.
+- **Manual:** copy each `*.bak` back over its original — `index.js` and the
+  `.css` files in the Claude Code `webview` folder, and `extension.js` one level
+  up. (In the `webview` files you can instead delete the block between the
+  `claude-code-rtl` sentinel comments; `extension.js` should be restored from
+  its backup.)
 
 Then **Developer: Reload Window**.
 
@@ -198,13 +215,16 @@ Then **Developer: Reload Window**.
 
 - The extension locates Claude Code via the official API
   (`vscode.extensions.getExtension('anthropic.claude-code')`) — no filesystem
-  globbing — and patches its `webview/index.{js,css}`.
+  globbing — and patches its `webview/index.js`, every webview stylesheet, and
+  the plan preview's template in `extension.js`.
 - AUTO uses a **first-strong-character** decision that is **locked once** per
   block, which is what prevents the left/right oscillation you'd get from
   `dir="auto"` while a reply streams in.
 - Forced RTL/LTR tag `<html data-claude-rtl-mode="…">`; the CSS drives direction
   from the root so it covers the whole webview, while a direct `direction: ltr`
   rule on `pre`/`code`/`.monaco-editor` keeps code LTR.
+- In Claude Code's new look the chat handles direction natively, so AUTO does
+  nothing there (`<html data-claude-rtl-native>`) and only the forced modes act.
 - See [`src/patcher.ts`](src/patcher.ts) and [`payloads/`](payloads).
 
 ---

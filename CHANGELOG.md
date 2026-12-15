@@ -4,6 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-15
+
+### Fixed
+- **Claude Code's new look no longer breaks.** With `claudeCode.newLook` on, the
+  webview links `webview/newLook.css` instead of `index.css`. Only `index.css`
+  was patched, so the JS payload ran with none of its CSS: the AUTO / RTL / LTR
+  panel showed up as three unstyled buttons laid out as a column of the page,
+  squeezing the chat, and the forced modes did nothing. The CSS payload now goes
+  into every webview stylesheet (all `webview/*.css` except `monaco.css`), so
+  whichever one the host links carries it.
+- **AUTO stays out of the new look's way.** The new look sets direction itself
+  (`unicode-bidi: plaintext` on blocks, its own `dir` on lists, tables and
+  quotes). Stamping `dir` on top of that indented list items twice and dropped
+  the bullet of an English item in a Hebrew list. In the new look's chat, AUTO
+  now leaves the page alone (`<html data-claude-rtl-native>`); RTL and LTR still
+  force the whole webview, including the new look's user bubbles and table boxes.
+  The classic look behaves exactly as before.
+
+### Added
+- **The plan preview is patched too.** The plan opens in its own webview whose
+  HTML is a template inside Claude Code's host bundle (`extension.js`), so
+  nothing appended to `webview/` ever reached it and Hebrew plans rendered
+  left-to-right. Both payloads are now also placed in that template (escaped for
+  a template literal, under the page's own CSP nonce), and the payload knows the
+  page (`window.__claudeCodeRtlSurface = 'plan'`): paragraphs, headings, lists,
+  quotes and tables get their direction, with the AUTO / RTL / LTR panel on top.
+  The step is best-effort and conservative: `extension.js` is backed up to
+  `extension.js.bak`, always rebuilt from that backup, syntax-checked before it
+  is written, and left untouched when the template is not recognised. New
+  setting `claudeCodeRtl.patchPlanPreview` (default `true`) turns it off. The
+  standalone scripts do the same (the `.sh` needs `perl` for this step).
+- The plugin manager and the other in-chat dialogs live inside the chat webview,
+  so they are covered by the stylesheet fix above.
+
+### Changed
+- The extension re-applies once after it is itself updated, so a new payload
+  reaches a Claude Code install that an older version already patched.
+- All three patchers write byte-identical output for the same payloads.
+
 ## [0.2.3] - 2026-08-28
 
 ### Fixed
