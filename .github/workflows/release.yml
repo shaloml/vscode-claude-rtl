@@ -31,8 +31,32 @@ jobs:
       - name: Package VSIX
         run: npx --yes @vscode/vsce package --out "vscode-claude-rtl-${GITHUB_REF_NAME#v}.vsix"
 
+      # The release body is this version's section of CHANGELOG.md, followed by
+      # how to install the attached VSIX. GitHub's generated notes (merged PRs,
+      # compare link) are appended after it by the action below.
+      - name: Write release notes
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v head="## [${ver}]" '
+            /^## \[/ { on = (index($0, head) == 1); next }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::warning::CHANGELOG.md has no section for ${ver}; the release gets generated notes only."
+          fi
+          {
+            echo
+            echo '## Install'
+            echo
+            echo "Download \`vscode-claude-rtl-${ver}.vsix\` below, then in VS Code run **Extensions: Install from VSIX…** and pick the file"
+            echo "(or \`code --install-extension vscode-claude-rtl-${ver}.vsix\`). When the extension reports that it applied the patch, run **Developer: Reload Window**."
+            echo
+            echo 'This extension edits files inside the installed Claude Code extension (backed up first, fully restorable). See the README for exactly what it changes. Not affiliated with Anthropic or Microsoft.'
+          } >> release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: '*.vsix'
+          body_path: release-notes.md
           generate_release_notes: true

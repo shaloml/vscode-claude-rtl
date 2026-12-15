@@ -19,7 +19,7 @@ npm run package     # vsce package → vscode-claude-rtl-X.Y.Z.vsix
 
 - Press **F5** in VS Code to launch an Extension Development Host with the extension loaded.
 - There is **no test suite, linter, or formatter** configured. Don't invent `npm test`/`npm run lint`.
-- Release: pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which compiles, packages the `.vsix`, and creates a GitHub Release. Keep `package.json` `version` and `CHANGELOG.md` in sync with the tag.
+- Release: pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which compiles, packages the `.vsix`, and creates a GitHub Release. Keep `package.json` `version` and `CHANGELOG.md` in sync with the tag. The release body is that version's `## [X.Y.Z]` section of `CHANGELOG.md` (plus install steps), so write the changelog entry for readers of the release page.
 
 ## Architecture — the key thing to understand
 
